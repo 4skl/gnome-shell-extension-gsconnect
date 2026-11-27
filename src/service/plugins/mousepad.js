@@ -407,12 +407,16 @@ const MousepadPlugin = GObject.registerClass({
             }
             if (hasStreamPos) {
                 for (const mon of monitors) {
+                    if (mon === null || typeof mon.get_geometry !== 'function')
+                        continue;
                     const geom = mon.get_geometry();
                     if (geom.x === sx && geom.y === sy && mon.get_width_mm() > 0 && mon.get_height_mm() > 0)
                         return [mon.get_width_mm(), mon.get_height_mm()];
                 }
             }
             for (const mon of monitors) {
+                if (mon === null || typeof mon.get_geometry !== 'function')
+                    continue;
                 const geom = mon.get_geometry();
                 if (geom.width === sw && geom.height === sh && mon.get_width_mm() > 0 && mon.get_height_mm() > 0)
                     return [mon.get_width_mm(), mon.get_height_mm()];
