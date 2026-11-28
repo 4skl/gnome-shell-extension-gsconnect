@@ -378,7 +378,8 @@ const MousepadPlugin = GObject.registerClass({
                 (conn, res) => {
                     this._pollingPointer = false;
                     try {
-                        const [gx, gy] = conn.call_finish(res).deepUnpack();
+                        const result = conn.call_finish(res);
+                        const [gx, gy] = result.deepUnpack();
                         const lx = gx - this._streamPos[0];
                         const ly = gy - this._streamPos[1];
                         if (Math.abs(lx - this._cursorLogical[0]) >= 0.5 ||
@@ -387,7 +388,7 @@ const MousepadPlugin = GObject.registerClass({
                             this._cropDirty = true;
                         }
                     } catch (e) {
-                        console.warn(`[GSConnect Mousepad] Shell Pointer unavailable: ${e.message}`);
+                        logError(e, 'Shell Pointer unavailable');
                         this._shellPointerAvailable = false;
                     }
                 }
