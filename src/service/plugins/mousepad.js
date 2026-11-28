@@ -23,6 +23,12 @@ const STREAM_PORT_MIN = 1720;
 const STREAM_PORT_MAX = 1764;
 const FALLBACK_MM_PER_PX = 25.4 / 96.0;
 
+// Frame pulling loop: timeout interval in ms, cursor poll divisor (every Nth tick)
+const SCREENSHARE_FRAME_PULL_INTERVAL = 10;
+const SCREENSHARE_CURSOR_POLL_TICK_DIVISOR = 3;
+// D-Bus call timeout in ms for pointer position query
+const SCREENSHOT_POINTER_DBUS_TIMEOUT_MS = 100;
+
 const PORTAL_BUS_NAME = 'org.freedesktop.portal.Desktop';
 const PORTAL_OBJECT_PATH = '/org/freedesktop/portal/desktop';
 const SCREENCAST_IFACE = 'org.freedesktop.portal.ScreenCast';
@@ -367,7 +373,7 @@ const MousepadPlugin = GObject.registerClass({
                 null,
                 new GLib.VariantType('(dd)'),
                 Gio.DBusCallFlags.NONE,
-                100,
+                SCREENSHOT_POINTER_DBUS_TIMEOUT_MS,
                 null,
                 (conn, res) => {
                     this._pollingPointer = false;
@@ -832,13 +838,13 @@ const MousepadPlugin = GObject.registerClass({
             const frameInterval = 1000 / fps; // ms per frame at target FPS
             this._screenShareTimerId = GLib.timeout_add(
                 GLib.PRIORITY_DEFAULT,
-                10,
+                SCREENSHARE_FRAME_PULL_INTERVAL,
                 () => {
                     if (!this._screenshare || !this._appsink) {
                         this._screenShareTimerId = 0;
                         return GLib.SOURCE_REMOVE;
                     }
-                    if (++pollTick % 3 === 0)
+                    if (++pollTick % SCREENSHARE_CURSOR_POLL_TICK_DIVISOR === 0)
                         this._pollLiveCursorPosition();
                     this._pullPipelineBusErrors();
                     const now = GLib.get_monotonic_time();
