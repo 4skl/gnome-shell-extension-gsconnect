@@ -962,21 +962,37 @@ const MousepadPlugin = GObject.registerClass({
             this._screenShareTimerId = 0;
         }
         if (this._pipeline !== null) {
-            this._pipeline.set_state(Gst.State.NULL);
+            try {
+                this._pipeline.set_state(Gst.State.NULL);
+            } catch (e) {
+                logError(e, 'Failed to stop GStreamer pipeline');
+            }
             this._pipeline = null;
             this._appsink = null;
             this._videobox = null;
             this._boxSinkPad = null;
         }
         if (this._streamConnection !== null) {
-            try { this._streamConnection.close(null); } catch {}
+            try {
+                this._streamConnection.close(null);
+            } catch (e) {
+                logError(e, 'Failed to close stream connection');
+            }
             this._streamConnection = null;
             this._streamOut = null;
             this._writingFrame = false;
         }
         if (this._tcpServer !== null) {
-            this._tcpServer.stop();
-            this._tcpServer.close();
+            try {
+                this._tcpServer.stop();
+            } catch (e) {
+                logError(e, 'Failed to stop TCP server');
+            }
+            try {
+                this._tcpServer.close();
+            } catch (e) {
+                logError(e, 'Failed to close TCP server');
+            }
             this._tcpServer = null;
         }
 
