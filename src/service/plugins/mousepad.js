@@ -169,6 +169,10 @@ const MousepadPlugin = GObject.registerClass({
         this._monitors = [];
         this._currentMonitorIndex = 0;
         this._lastMonitorSwitchTime = 0;
+
+        // Received settings from device (FPS, bitrate)
+        this._receivedFps = null;
+        this._receivedBitrate = null;
     }
 
     get state() {
@@ -612,6 +616,8 @@ const MousepadPlugin = GObject.registerClass({
                     streamPort,
                     width: this._streamLogicalSize[0],
                     height: this._streamLogicalSize[1],
+                    cursorX: this._cursorLogical[0],
+                    cursorY: this._cursorLogical[1],
                 },
             });
             // Stop the old pipeline - device is now connected to the new one
@@ -807,6 +813,16 @@ const MousepadPlugin = GObject.registerClass({
             }
         }
 
+        // Handle cursor position sent from Android device (for multiscreen tracking)
+        if (body.cursorX !== undefined && body.cursorY !== undefined) {
+            const cursorX = parseFloat(body.cursorX);
+            const cursorY = parseFloat(body.cursorY);
+            if (cursorX >= 0 && cursorY >= 0) {
+                this._cursorLogical = [cursorX, cursorY];
+                this._cropDirty = true;
+            }
+        }
+
         // Store FPS and bitrate from the packet for use in _startScreenSharing
         if (body.fps !== undefined) {
             this._receivedFps = parseInt(body.fps);
@@ -953,45 +969,61 @@ const MousepadPlugin = GObject.registerClass({
             pwFd = fdList.steal_fds()[fdReply.deepUnpack()[0]];
             if (!this._screenshare) { try { GLib.close(pwFd); } catch {} return null; }
 
-            const streamPort = this._openTcpServer();
-            if (!this._screenshare) {
-                if (this._tcpServer) { this._tcpServer.stop(); this._tcpServer.close(); this._tcpServer = null; }
-                return null;
+            // Use try-finally to ensure fd is closed if _openTcpServer or pipeline creation fails
+            let streamPort = 0;
+            try {
+                streamPort = this._openTcpServer();
+                if (!this._screenshare) {
+                    if (this._tcpServer) { this._tcpServer.stop(); this._tcpServer.close(); this._tcpServer = null; }
+                    return null;
+                }
+                const streamHost = this._getLocalIpAddress();
+                const [outW, outH] = this._computeFixedOutputSize();
+                this._streamPixelSize = [...this._streamLogicalSize];
+                const fps = this._receivedFps || SCREENSHARE_FPS;
+                const bitrate = this._receivedBitrate || SCREENSHARE_BITRATE_KBPS;
+
+                const pipelineDesc =
+                    `pipewiresrc fd=${pwFd} path=${nodeId} do-timestamp=true ! ` +
+                    `videorate ! video/x-raw,framerate=${fps}/1 ! ` +
+                    `videoconvert n-threads=0 ! video/x-raw,format=BGRx ! ` +
+                    `videobox name=box fill=black ! ` +
+                    `videoscale n-threads=0 method=bilinear ! video/x-raw,width=${outW},height=${outH} ! ` +
+                    `videoconvert n-threads=0 ! video/x-raw,format=I420 ! ` +
+                    `queue max-size-buffers=1 leaky=downstream ! ` +
+                    `x264enc tune=zerolatency speed-preset=ultrafast bitrate=${bitrate} ` +
+                    `intra-refresh=true sliced-threads=true vbv-buf-capacity=100 key-int-max=60 ! ` +
+                    `h264parse config-interval=-1 ! ` +
+                    `video/x-h264,stream-format=byte-stream,alignment=au ! ` +
+                    `appsink name=sink emit-signals=false max-buffers=2 drop=false sync=false`;
+
+                this._pipeline = Gst.parse_launch(pipelineDesc);
+                pwFd = -1;
+                this._videobox = this._pipeline.get_by_name('box');
+                this._appsink = this._pipeline.get_by_name('sink');
+                this._boxSinkPad = this._videobox.get_static_pad('sink');
+                this._boxLeft = null;
+                this._boxTop = null;
+                this._applyCrop();
+
+                // Pre-warm: pipeline is ready but frame loop and packet sending are skipped
+                // Device will connect directly when it receives the stream details
+
+                this._startingScreenShare = false;
+                return [streamHost, streamPort];
+            } catch (e) {
+                // Clean up resources on failure
+                if (pwFd !== -1) {
+                    try { GLib.close(pwFd); } catch {}
+                    pwFd = -1;
+                }
+                if (this._tcpServer) {
+                    try { this._tcpServer.stop(); } catch {}
+                    try { this._tcpServer.close(); } catch {}
+                    this._tcpServer = null;
+                }
+                throw e;
             }
-            const streamHost = this._getLocalIpAddress();
-            const [outW, outH] = this._computeFixedOutputSize();
-            this._streamPixelSize = [...this._streamLogicalSize];
-            const fps = this._receivedFps || SCREENSHARE_FPS;
-            const bitrate = this._receivedBitrate || SCREENSHARE_BITRATE_KBPS;
-
-            const pipelineDesc =
-                `pipewiresrc fd=${pwFd} path=${nodeId} do-timestamp=true ! ` +
-                `videorate ! video/x-raw,framerate=${fps}/1 ! ` +
-                `videoconvert n-threads=0 ! video/x-raw,format=BGRx ! ` +
-                `videobox name=box fill=black ! ` +
-                `videoscale n-threads=0 method=bilinear ! video/x-raw,width=${outW},height=${outH} ! ` +
-                `videoconvert n-threads=0 ! video/x-raw,format=I420 ! ` +
-                `queue max-size-buffers=1 leaky=downstream ! ` +
-                `x264enc tune=zerolatency speed-preset=ultrafast bitrate=${bitrate} ` +
-                `intra-refresh=true sliced-threads=true vbv-buf-capacity=100 key-int-max=60 ! ` +
-                `h264parse config-interval=-1 ! ` +
-                `video/x-h264,stream-format=byte-stream,alignment=au ! ` +
-                `appsink name=sink emit-signals=false max-buffers=2 drop=false sync=false`;
-
-            this._pipeline = Gst.parse_launch(pipelineDesc);
-            pwFd = -1;
-            this._videobox = this._pipeline.get_by_name('box');
-            this._appsink = this._pipeline.get_by_name('sink');
-            this._boxSinkPad = this._videobox.get_static_pad('sink');
-            this._boxLeft = null;
-            this._boxTop = null;
-            this._applyCrop();
-
-            // Pre-warm: pipeline is ready but frame loop and packet sending are skipped
-            // Device will connect directly when it receives the stream details
-
-            this._startingScreenShare = false;
-            return [streamHost, streamPort];
         } catch (e) {
             if (pwFd !== -1) {
                 try { GLib.close(pwFd); } catch {}
