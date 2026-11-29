@@ -22,6 +22,8 @@ const SCREENSHARE_ZOOM_OUT = 1.0; // 1.0 = strict 1:1 physical mm; increase (e.g
 const STREAM_PORT_MIN = 1720;
 const STREAM_PORT_MAX = 1764;
 const FALLBACK_MM_PER_PX = 25.4 / 96.0;
+// Multiscreen: debounce time in ms for monitor switch
+const SCREENSHARE_MONITOR_SWITCH_DEBOOUNCE_MS = 500;
 
 // Frame pulling loop: timeout interval in ms, cursor poll divisor (every Nth tick)
 const SCREENSHARE_FRAME_PULL_INTERVAL = 10;
@@ -159,6 +161,14 @@ const MousepadPlugin = GObject.registerClass({
         this._monitorMm = [508, 285];
         this._cursorLogical = [960, 540];
         this._phoneViewMm = [70, 140];
+
+        // Zoom level (1.0 = 1:1, >1 = zoomed in, <1 = zoomed out)
+        this._zoomLevel = 1.0;
+
+        // Multiscreen: track all monitors
+        this._monitors = [];
+        this._currentMonitorIndex = 0;
+        this._lastMonitorSwitchTime = 0;
     }
 
     get state() {
@@ -434,6 +444,185 @@ const MousepadPlugin = GObject.registerClass({
         return [sw * FALLBACK_MM_PER_PX, sh * FALLBACK_MM_PER_PX];
     }
 
+    // Get all monitor geometries for multiscreen support
+    _getAllMonitors() {
+        const monitors = [];
+        try {
+            const display = Gdk.Display.get_default();
+            if (!display)
+                return monitors;
+
+            let monList;
+            if (typeof display.get_n_monitors === 'function') {
+                for (let i = 0; i < display.get_n_monitors(); i++)
+                    monList = display.get_monitor(i);
+            } else if (typeof display.get_monitors === 'function') {
+                monList = display.get_monitors();
+            }
+
+            if (monList) {
+                if (monList.get_n_items) {
+                    for (let i = 0; i < monList.get_n_items(); i++) {
+                        const mon = monList.get_item(i);
+                        if (mon && typeof mon.get_geometry === 'function') {
+                            const geom = mon.get_geometry();
+                            monitors.push({
+                                index: i,
+                                x: geom.x,
+                                y: geom.y,
+                                width: geom.width,
+                                height: geom.height,
+                            });
+                        }
+                    }
+                } else if (monList.get_geometry) {
+                    const geom = monList.get_geometry();
+                    monitors.push({
+                        index: 0,
+                        x: geom.x,
+                        y: geom.y,
+                        width: geom.width,
+                        height: geom.height,
+                    });
+                }
+            }
+        } catch (e) {
+            logError(e, 'Failed to get monitor geometries');
+        }
+        return monitors;
+    }
+
+    // Check if cursor is near monitor boundary and switch if needed
+    _checkMonitorBoundarySwitch() {
+        if (!this._screenshare || this._monitors.length === 0)
+            return;
+
+        const [cursorX, cursorY] = this._cursorLogical;
+        const [streamX, streamY] = this._streamPos;
+
+        for (const monitor of this._monitors) {
+            const monScreenX = monitor.x;
+            const monScreenY = monitor.y;
+            const monWidth = monitor.width;
+            const monHeight = monitor.height;
+
+            const monRight = monScreenX + monWidth;
+            const monBottom = monScreenY + monHeight;
+
+            const leftEdge = cursorX - streamX - monScreenX;
+            const rightEdge = monRight - (cursorX - streamX);
+            const topEdge = cursorY - streamY - monScreenY;
+            const bottomEdge = monBottom - (cursorY - streamY);
+
+            const edgeThreshold = 50;
+
+            const isNearLeftEdge = leftEdge < edgeThreshold && monitor.x !== 0;
+            const isNearRightEdge = rightEdge < edgeThreshold;
+            const isNearTopEdge = topEdge < edgeThreshold && monitor.y !== 0;
+            const isNearBottomEdge = bottomEdge < edgeThreshold;
+
+            if (isNearLeftEdge || isNearRightEdge || isNearTopEdge || isNearBottomEdge) {
+                const now = GLib.get_monotonic_time();
+                if (now - this._lastMonitorSwitchTime < SCREENSHARE_MONITOR_SWITCH_DEBOOUNCE_MS)
+                    continue;
+
+                this._trySwitchToAdjacentMonitor(monitor, {
+                    left: isNearLeftEdge,
+                    right: isNearRightEdge,
+                    top: isNearTopEdge,
+                    bottom: isNearBottomEdge,
+                });
+                break;
+            }
+        }
+    }
+
+    _trySwitchToAdjacentMonitor(currentMonitor, edges) {
+        const display = Gdk.Display.get_default();
+        if (!display)
+            return;
+
+        let targetMon = null;
+        const currentIndex = currentMonitor.index;
+        const monWidth = currentMonitor.width;
+        const monHeight = currentMonitor.height;
+
+        // Find the actual adjacent monitor by geometry, not by index order
+        if (edges.left) {
+            // Look for monitor to the left (same vertical range, x < current.x)
+            for (const mon of this._monitors) {
+                if (mon.x + mon.width === currentMonitor.x &&
+                    mon.y === currentMonitor.y) {
+                    targetMon = display.get_monitor(mon.index);
+                    break;
+                }
+            }
+        } else if (edges.right) {
+            // Look for monitor to the right (same vertical range, x > current.x)
+            for (const mon of this._monitors) {
+                if (mon.x === currentMonitor.x + monWidth &&
+                    mon.y === currentMonitor.y) {
+                    targetMon = display.get_monitor(mon.index);
+                    break;
+                }
+            }
+        } else if (edges.top) {
+            // Look for monitor above (same horizontal range, y < current.y)
+            for (const mon of this._monitors) {
+                if (mon.x === currentMonitor.x &&
+                    mon.y + mon.height === currentMonitor.y) {
+                    targetMon = display.get_monitor(mon.index);
+                    break;
+                }
+            }
+        } else if (edges.bottom) {
+            // Look for monitor below (same horizontal range, y > current.y)
+            for (const mon of this._monitors) {
+                if (mon.x === currentMonitor.x &&
+                    mon.y === currentMonitor.y + monHeight) {
+                    targetMon = display.get_monitor(mon.index);
+                    break;
+                }
+            }
+        }
+
+        if (targetMon && typeof targetMon.get_geometry === 'function') {
+            const geom = targetMon.get_geometry();
+            this._lastMonitorSwitchTime = GLib.get_monotonic_time();
+            this._switchToMonitor(geom);
+        }
+    }
+
+    async _switchToMonitor(geom) {
+        log(`Switching to monitor ${geom.x},${geom.y} ${geom.width}x${geom.height}`);
+
+        this._streamPos = [geom.x, geom.y];
+        this._streamLogicalSize = [geom.width, geom.height];
+
+        // Pre-warm the new pipeline so it's ready when the device connects
+        const preWarmResult = await this._preWarmPipeline();
+        if (preWarmResult && this.device.connected) {
+            const [streamHost, streamPort] = preWarmResult;
+            // Send new stream details to device - it will connect to the pre-warmed pipeline
+            this.device.sendPacket({
+                type: 'kdeconnect.mousepad.screenshare',
+                body: {
+                    switchScreen: true,
+                    streamHost,
+                    streamPort,
+                    width: this._streamLogicalSize[0],
+                    height: this._streamLogicalSize[1],
+                },
+            });
+            // Stop the old pipeline - device is now connected to the new one
+            await this._stopScreenSharing(false);
+        } else {
+            // Pre-warming failed, fall back to normal switch
+            await this._stopScreenSharing(false);
+            this._startScreenSharing(true);
+        }
+    }
+
     _computeFixedOutputSize() {
         const [viewWmm, viewHmm] = this._phoneViewMm;
         const aspect = viewWmm / viewHmm;
@@ -463,8 +652,11 @@ const MousepadPlugin = GObject.registerClass({
         const [monWmm, monHmm] = this._monitorMm;
         const [viewWmm, viewHmm] = this._phoneViewMm;
 
-        let cropW = Math.round(streamW * (viewWmm / monWmm) * SCREENSHARE_ZOOM_OUT);
-        let cropH = Math.round(streamH * (viewHmm / monHmm) * SCREENSHARE_ZOOM_OUT);
+        // Use dynamic zoom level instead of hardcoded SCREENSHARE_ZOOM_OUT
+        const effectiveZoom = this._zoomLevel * SCREENSHARE_ZOOM_OUT;
+        // Zoom > 1 means zoomed in → crop area should shrink (divide, not multiply)
+        let cropW = Math.round(streamW * (viewWmm / monWmm) / effectiveZoom);
+        let cropH = Math.round(streamH * (viewHmm / monHmm) / effectiveZoom);
         cropW = Math.min(streamW, Math.max(64, cropW - (cropW % 2)));
         cropH = Math.min(streamH, Math.max(64, cropH - (cropH % 2)));
 
@@ -589,6 +781,32 @@ const MousepadPlugin = GObject.registerClass({
 
         this._updateViewport(body);
 
+        // Handle zoom level
+        if (body.zoom !== undefined) {
+            this._zoomLevel = parseFloat(body.zoom);
+            this._cropDirty = true; // Force crop update so zoom takes effect live
+        }
+
+        // Handle multiscreen monitor info
+        if (body.monitorIndex !== undefined && body.monitorWidth !== undefined) {
+            this._currentMonitorIndex = parseInt(body.monitorIndex);
+            // Store monitor info for auto-switching
+            const monitorInfo = {
+                index: this._currentMonitorIndex,
+                x: parseFloat(body.monitorX || 0),
+                y: parseFloat(body.monitorY || 0),
+                width: parseFloat(body.monitorWidth),
+                height: parseFloat(body.monitorHeight),
+            };
+            // Update or add monitor info
+            const idx = this._monitors.findIndex(m => m.index === monitorInfo.index);
+            if (idx >= 0) {
+                this._monitors[idx] = monitorInfo;
+            } else {
+                this._monitors.push(monitorInfo);
+            }
+        }
+
         // Store FPS and bitrate from the packet for use in _startScreenSharing
         if (body.fps !== undefined) {
             this._receivedFps = parseInt(body.fps);
@@ -679,7 +897,113 @@ const MousepadPlugin = GObject.registerClass({
         });
     }
 
-    async _startScreenSharing(forcePrompt = false) {
+    async _preWarmPipeline() {
+        if (!this.settings.get_boolean('share-screen') || this._screenshare || this._startingScreenShare)
+            return null;
+
+        this._startingScreenShare = true;
+        this._screenshare = true;
+        let pwFd = -1;
+
+        try {
+            const sessionToken = `gsconnect_sess_${GLib.random_int_range(100000, 999999)}`;
+            const createRes = await this._portalRequest(
+                'CreateSession', '(a{sv})', [],
+                {session_handle_token: new GLib.Variant('s', sessionToken)}
+            );
+            this._portalSessionPath = createRes.session_handle.deepUnpack();
+            const selectOptions = {
+                types: new GLib.Variant('u', 1),
+                cursor_mode: new GLib.Variant('u', 2),
+                persist_mode: new GLib.Variant('u', 2),
+            };
+            const savedToken = this._loadRestoreToken();
+            if (savedToken)
+                selectOptions.restore_token = new GLib.Variant('s', savedToken);
+            await this._portalRequest('SelectSources', '(oa{sv})', [this._portalSessionPath], selectOptions);
+            const startRes = await this._portalRequest('Start', '(osa{sv})', [this._portalSessionPath, ''], {});
+            if (startRes.restore_token)
+                this._saveRestoreToken(startRes.restore_token.deepUnpack());
+            const streams = startRes.streams.deepUnpack();
+            if (!streams.length)
+                throw new Error('No screen stream selected for pre-warm');
+            const [nodeId, streamProps] = streams[0];
+            const hasStreamPos = Boolean(streamProps.position);
+            this._streamPos = hasStreamPos ? streamProps.position.deepUnpack() : [0, 0];
+            this._streamLogicalSize = streamProps.size ? streamProps.size.deepUnpack() : [1920, 1080];
+            this._monitorMm = this._detectMonitorPhysicalSize(this._streamPos, this._streamLogicalSize, hasStreamPos);
+            this._shellPointerAvailable = true;
+            this._fracX = 0;
+            this._fracY = 0;
+            this._cursorLogical = [this._streamLogicalSize[0] * 0.5, this._streamLogicalSize[1] * 0.5];
+            this._pollLiveCursorPosition();
+
+            const [fdReply, fdList] = await new Promise((resolve, reject) => {
+                Gio.DBus.session.call_with_unix_fd_list(
+                    PORTAL_BUS_NAME, PORTAL_OBJECT_PATH, SCREENCAST_IFACE,
+                    'OpenPipeWireRemote',
+                    new GLib.Variant('(oa{sv})', [this._portalSessionPath, {}]),
+                    new GLib.VariantType('(h)'), Gio.DBusCallFlags.NONE, -1, null, null,
+                    (conn, res) => {
+                        try { resolve(conn.call_with_unix_fd_list_finish(res)); }
+                        catch (e) { reject(e); }
+                    }
+                );
+            });
+            pwFd = fdList.steal_fds()[fdReply.deepUnpack()[0]];
+            if (!this._screenshare) { try { GLib.close(pwFd); } catch {} return null; }
+
+            const streamPort = this._openTcpServer();
+            if (!this._screenshare) {
+                if (this._tcpServer) { this._tcpServer.stop(); this._tcpServer.close(); this._tcpServer = null; }
+                return null;
+            }
+            const streamHost = this._getLocalIpAddress();
+            const [outW, outH] = this._computeFixedOutputSize();
+            this._streamPixelSize = [...this._streamLogicalSize];
+            const fps = this._receivedFps || SCREENSHARE_FPS;
+            const bitrate = this._receivedBitrate || SCREENSHARE_BITRATE_KBPS;
+
+            const pipelineDesc =
+                `pipewiresrc fd=${pwFd} path=${nodeId} do-timestamp=true ! ` +
+                `videorate ! video/x-raw,framerate=${fps}/1 ! ` +
+                `videoconvert n-threads=0 ! video/x-raw,format=BGRx ! ` +
+                `videobox name=box fill=black ! ` +
+                `videoscale n-threads=0 method=bilinear ! video/x-raw,width=${outW},height=${outH} ! ` +
+                `videoconvert n-threads=0 ! video/x-raw,format=I420 ! ` +
+                `queue max-size-buffers=1 leaky=downstream ! ` +
+                `x264enc tune=zerolatency speed-preset=ultrafast bitrate=${bitrate} ` +
+                `intra-refresh=true sliced-threads=true vbv-buf-capacity=100 key-int-max=60 ! ` +
+                `h264parse config-interval=-1 ! ` +
+                `video/x-h264,stream-format=byte-stream,alignment=au ! ` +
+                `appsink name=sink emit-signals=false max-buffers=2 drop=false sync=false`;
+
+            this._pipeline = Gst.parse_launch(pipelineDesc);
+            pwFd = -1;
+            this._videobox = this._pipeline.get_by_name('box');
+            this._appsink = this._pipeline.get_by_name('sink');
+            this._boxSinkPad = this._videobox.get_static_pad('sink');
+            this._boxLeft = null;
+            this._boxTop = null;
+            this._applyCrop();
+
+            // Pre-warm: pipeline is ready but frame loop and packet sending are skipped
+            // Device will connect directly when it receives the stream details
+
+            this._startingScreenShare = false;
+            return [streamHost, streamPort];
+        } catch (e) {
+            if (pwFd !== -1) {
+                try { GLib.close(pwFd); } catch {}
+            }
+            logError(e, 'Screen sharing pre-warm failed');
+            this._startingScreenShare = false;
+            await this._stopScreenSharing(false);
+            return null;
+        }
+    }
+
+    async _startScreenSharing(forcePrompt = false, sendPacketToDevice = true) {
         if (!this.settings.get_boolean('share-screen') || this._screenshare || this._startingScreenShare)
             return;
 
@@ -729,6 +1053,14 @@ const MousepadPlugin = GObject.registerClass({
             this._monitorMm = this._detectMonitorPhysicalSize(
                 this._streamPos, this._streamLogicalSize, hasStreamPos
             );
+
+            // Initialize monitors list for multiscreen support
+            this._monitors = this._getAllMonitors();
+            this._currentMonitorIndex = this._monitors.findIndex(
+                m => m.x === this._streamPos[0] && m.y === this._streamPos[1]
+            );
+            if (this._currentMonitorIndex < 0)
+                this._currentMonitorIndex = 0;
 
             this._shellPointerAvailable = true;
             this._fracX = 0;
@@ -820,7 +1152,8 @@ const MousepadPlugin = GObject.registerClass({
                 return;
             }
 
-            if (this.device.connected) {
+            // Send start packet to device (skip for pre-warming)
+            if (sendPacketToDevice && this.device.connected) {
                 this.device.sendPacket({
                     type: 'kdeconnect.mousepad.screenshare',
                     body: {
@@ -834,28 +1167,35 @@ const MousepadPlugin = GObject.registerClass({
                 });
             }
 
-            let pollTick = 0;
-            let lastFrameTime = GLib.get_monotonic_time();
-            const frameInterval = 1000 / fps; // ms per frame at target FPS
-            this._screenShareTimerId = GLib.timeout_add(
-                GLib.PRIORITY_DEFAULT,
-                SCREENSHARE_FRAME_PULL_INTERVAL,
-                () => {
-                    if (!this._screenshare || !this._appsink) {
-                        this._screenShareTimerId = 0;
-                        return GLib.SOURCE_REMOVE;
+            // Only start frame loop for normal operation (not pre-warming)
+            if (sendPacketToDevice) {
+                let pollTick = 0;
+                let lastFrameTime = GLib.get_monotonic_time();
+                const frameInterval = 1000 / fps; // ms per frame at target FPS
+                this._screenShareTimerId = GLib.timeout_add(
+                    GLib.PRIORITY_DEFAULT,
+                    SCREENSHARE_FRAME_PULL_INTERVAL,
+                    () => {
+                        if (!this._screenshare || !this._appsink) {
+                            this._screenShareTimerId = 0;
+                            return GLib.SOURCE_REMOVE;
+                        }
+                        if (++pollTick % SCREENSHARE_CURSOR_POLL_TICK_DIVISOR === 0)
+                            this._pollLiveCursorPosition();
+                        this._pullPipelineBusErrors();
+                        // Check for multiscreen boundary crossing
+                        this._checkMonitorBoundarySwitch();
+                        const now = GLib.get_monotonic_time();
+                        if (now - lastFrameTime >= frameInterval) {
+                            lastFrameTime = now;
+                            this._pullAndSendFrame();
+                        }
+                        return GLib.SOURCE_CONTINUE;
                     }
-                    if (++pollTick % SCREENSHARE_CURSOR_POLL_TICK_DIVISOR === 0)
-                        this._pollLiveCursorPosition();
-                    this._pullPipelineBusErrors();
-                    const now = GLib.get_monotonic_time();
-                    if (now - lastFrameTime >= frameInterval) {
-                        lastFrameTime = now;
-                        this._pullAndSendFrame();
-                    }
-                    return GLib.SOURCE_CONTINUE;
-                }
-            );
+                );
+            }
+
+            return [streamHost, streamPort];
         } catch (e) {
             if (pwFd !== -1) {
                 try { GLib.close(pwFd); } catch {}
