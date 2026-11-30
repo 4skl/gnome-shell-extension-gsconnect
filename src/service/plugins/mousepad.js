@@ -319,12 +319,48 @@ const MousepadPlugin = GObject.registerClass({
                 } else if (input.specialKey && KeyMap.has(input.specialKey)) {
                     if (!globalThis.HAVE_GNOME) {
                         keysym = KeyMapCodes.get(input.specialKey);
-                        this._input.pressKeys(keysym, modifiers_codes);
+                        if (input.keyup)
+                            this._input.releaseKeys(keysym, modifiers_codes);
+                        else
+                            this._input.pressKeys(keysym, modifiers_codes);
                     } else {
                         keysym = KeyMap.get(input.specialKey);
-                        this._input.pressKeys(keysym, modifiers);
+                        if (input.keyup)
+                            this._input.releaseKeys(keysym, modifiers);
+                        else
+                            this._input.pressKeys(keysym, modifiers);
                     }
                     this._sendEcho(input);
+                }
+                break;
+
+            case (input.hasOwnProperty('ctrl') || input.hasOwnProperty('alt') ||
+                  input.hasOwnProperty('shift') || input.hasOwnProperty('super')):
+                // Handle modifier-only packets from keyboard toolbar
+                // Modifier-only packets (no specialKey, no key) press/release the modifier key
+                if (input.ctrl !== undefined && !input.specialKey && !input.key) {
+                    if (input.ctrl)
+                        this._input.pressKeysym(Gdk.KEY_Control_L);
+                    else
+                        this._input.releaseKeysym(Gdk.KEY_Control_L);
+                }
+                if (input.alt !== undefined && !input.specialKey && !input.key) {
+                    if (input.alt)
+                        this._input.pressKeysym(Gdk.KEY_Alt_L);
+                    else
+                        this._input.releaseKeysym(Gdk.KEY_Alt_L);
+                }
+                if (input.shift !== undefined && !input.specialKey && !input.key) {
+                    if (input.shift)
+                        this._input.pressKeysym(Gdk.KEY_Shift_L);
+                    else
+                        this._input.releaseKeysym(Gdk.KEY_Shift_L);
+                }
+                if (input.super !== undefined && !input.specialKey && !input.key) {
+                    if (input.super)
+                        this._input.pressKeysym(Gdk.KEY_Super_L);
+                    else
+                        this._input.releaseKeysym(Gdk.KEY_Super_L);
                 }
                 break;
 
